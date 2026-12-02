@@ -65,9 +65,12 @@ Deployed the same way as the medic bot: Cloud Run service `tau2-airline-bridge`,
   any open conversation; Verdict starts each case with `/reset` anyway.
 - `GEMINI_API_KEY` is a plain environment variable on the service, copied from medic-bot's
   `GOOGLE_API_KEY` (Secret Manager is not enabled in this project).
-- Tracing is off in the cloud: a local Verdict at `localhost:8000` can't be reached from Cloud Run.
-  Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `_HEADERS` on the service only when Verdict itself has a
-  public URL.
+- Tracing is on in the cloud, to the hosted Verdict (`ca-verdict-backend...azurecontainerapps.io`):
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_PROTOCOL` and `_HEADERS` are set on the service. Each
+  `/invoke` flushes its spans before replying, because Cloud Run throttles CPU after a response and
+  a background export might never run. A local Verdict at `localhost:8000` can't be reached from
+  Cloud Run; use the local bridge for that. To change the token:
+  `gcloud run services update tau2-airline-bridge --region us-central1 --update-env-vars "^@^OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Bearer%20<token>"`
 
 Redeploy after changing code, from the repo root:
 

@@ -174,7 +174,12 @@ class VerdictBridgeHandler(BaseHTTPRequestHandler):
         if self.path == "/invoke":
             try:
                 data = json.loads(body) if body else {}
-                self._send_json(200, invoke(data["input"], data.get("session_id"), data.get("model")))
+                result = invoke(data["input"], data.get("session_id"), data.get("model"))
+                if TRACER:
+                    # Cloud Run throttles CPU once the response is sent, so export the turn's spans now.
+                    from opentelemetry import trace
+                    trace.get_tracer_provider().force_flush(10_000)
+                self._send_json(200, result)
             except Exception as exc:
                 # A 500 is how Verdict learns the harness broke; never crash the process.
                 print(f"[verdict-bridge] /invoke failed: {exc!r}")
