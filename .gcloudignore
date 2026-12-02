@@ -1,0 +1,22 @@
+# What `gcloud run deploy --source .` leaves out of the upload; same list as .dockerignore.
+.gcloudignore
+.git
+.venv
+**/__pycache__
+.env
+web
+figs
+docs
+examples
+tests
+scripts
+verdict_inputs
+data/voice
+data/tau2/results
+data/tau2/multilingual
+data/tau2/multilingual_extensions
+data/tau2/domains/retail
+data/tau2/domains/telecom
+data/tau2/domains/banking_knowledge
+data/tau2/domains/intake
+data/tau2/domains/mock

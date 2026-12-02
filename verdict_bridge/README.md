@@ -52,6 +52,66 @@ uv run python verdict_bridge/verdict_bridge.py
 `--help` on that command prints what it is wired to. No auto-start: tau2 has no long-running app of
 its own to hook into.
 
+## Deploying to Cloud Run
+
+Deployed the same way as the medic bot: Cloud Run service `tau2-airline-bridge`, project
+`medic-bot-100490`, region `us-central1`, built from source by Cloud Build, public (no auth).
+
+- `Dockerfile` (repo root) builds only tau2's code, the airline data and this folder;
+  `.dockerignore` / `.gcloudignore` keep the other 1.4 GB of the repo out of the upload.
+- The bridge listens on `$PORT` (Cloud Run sets 8080; locally it stays 9102).
+- **Max instances is 1, on purpose.** Conversations live in the bridge's memory, so a second
+  instance would not see turns the first one handled. It also scales to zero when idle, which ends
+  any open conversation; Verdict starts each case with `/reset` anyway.
+- `GEMINI_API_KEY` is a plain environment variable on the service, copied from medic-bot's
+  `GOOGLE_API_KEY` (Secret Manager is not enabled in this project).
+- Tracing is off in the cloud: a local Verdict at `localhost:8000` can't be reached from Cloud Run.
+  Set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `_HEADERS` on the service only when Verdict itself has a
+  public URL.
+
+Redeploy after changing code, from the repo root:
+
+```
+gcloud run deploy tau2-airline-bridge --source . --region us-central1
+```
+
+(Existing settings and environment variables are kept.) The service URL is the endpoint to paste
+into Verdict; no tunnel needed.
+
+## Tracing (OpenTelemetry)
+
+With tracing on, every turn is sent to Verdict as OpenTelemetry GenAI spans, which Verdict reads with
+no span mapping:
+
+- `invoke_agent airline`: one root span per `/invoke`.
+- `chat <model>`: one per model call, with the model, what the model was handed, its reply (text or
+  the tool calls it asked for) and token counts.
+- `execute_tool <tool>`: one per tool call, with arguments and result.
+
+Every span carries `session.id` and `gen_ai.conversation.id` (Verdict's `session_id`), so Verdict
+groups a conversation's spans together.
+
+To turn it on:
+
+1. In Verdict's Agent connection screen, under Trace capture, click **Create token** and copy it.
+2. Add these two lines to the repo-root dotenv file (the bridge runs on this Mac, not in Docker, so
+   it uses `localhost`, not `host.docker.internal`):
+
+   ```
+   OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:8000/v1/otlp/traces
+   OTEL_EXPORTER_OTLP_TRACES_HEADERS=Authorization=Bearer%20<your ingest token>
+   ```
+
+3. Restart the bridge with the OTel packages:
+
+   ```
+   uv run --with opentelemetry-sdk --with opentelemetry-exporter-otlp-proto-http python verdict_bridge/verdict_bridge.py
+   ```
+
+The startup lines show `Tracing: on, to http://localhost:8000/v1/otlp/traces`. With no endpoint set,
+tracing is off and the bridge behaves exactly as before. Spans go out in batches every few seconds.
+A 401 in the bridge's output means the token is wrong or was revoked.
+
 ## What to give Verdict
 
 - **Source document:** upload `data/tau2/domains/airline/policy.md`. It is the agent's whole rulebook.
@@ -64,7 +124,9 @@ its own to hook into.
 ## Connecting Verdict to this bridge
 
 - **Verdict runs directly on this machine:** `http://127.0.0.1:9102`
-- **Verdict's backend runs inside Docker on this machine:** `http://host.docker.internal:9102`
+- **Verdict's backend runs inside Docker on this machine:** `http://host.docker.internal:9102`.
+  This is the case for verdict-mvp's `docker compose` setup (container `verdict-mvp-backend-1`):
+  `http://127.0.0.1:9102` there fails with "Connection refused".
 - **Verdict is hosted elsewhere:** see Tunneling below.
 
 After pasting the URL, press **Save**, then **Test connection**. It calls `/reset`, then probes

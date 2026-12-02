@@ -14,6 +14,12 @@ Model: any LiteLLM model string. Default Gemini (GEMINI_API_KEY, read from the r
 tau2 itself). Override with the VERDICT_BRIDGE_MODEL env var, or per call with Verdict's optional
 `model` field (an arena run).
 
+Tracing (optional): when OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is set (shell or the repo's dotenv file),
+each turn is sent to Verdict as OpenTelemetry GenAI spans: one `invoke_agent` span per turn, a
+`chat` span per model call and an `execute_tool` span per tool call, all carrying `session.id`.
+Verdict reads these without a span mapping. Needs the OTel packages, so run it with:
+  uv run --with opentelemetry-sdk --with opentelemetry-exporter-otlp-proto-http python verdict_bridge/verdict_bridge.py
+
 Run from the repo root:  uv run python verdict_bridge/verdict_bridge.py   (--help for a summary)
 """
 
@@ -21,13 +27,47 @@ import argparse
 import json
 import os
 import threading
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from tau2.agent.llm_agent import LLMAgent
+from tau2.agent.llm_agent import LLMAgent  # importing tau2 loads the repo's dotenv file
 from tau2.data_model.message import MultiToolMessage, UserMessage
 from tau2.domains.airline.environment import get_environment
 
-PORT = 9102  # 9101 is taken by ~/ThirdActLabs/Testing/parlant-verdict-bridge
+
+def _make_tracer():
+    """The standard OTEL_EXPORTER_OTLP_* variables configure the exporter; no endpoint means tracing off."""
+    if not os.environ.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"):
+        return None
+    try:
+        from opentelemetry import trace
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+    except ImportError:
+        print("[verdict-bridge] tracing off: OpenTelemetry not installed, run with "
+              "`uv run --with opentelemetry-sdk --with opentelemetry-exporter-otlp-proto-http ...`")
+        return None
+    provider = TracerProvider(resource=Resource.create({"service.name": "tau2-airline-agent"}))
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+    trace.set_tracer_provider(provider)
+    return trace.get_tracer("verdict_bridge")
+
+
+TRACER = _make_tracer()
+
+
+def _span(name: str, attributes: dict):
+    return TRACER.start_as_current_span(name, attributes=attributes) if TRACER else nullcontext()
+
+
+def _as_messages(incoming) -> list:
+    """What the model was just handed this round, as GenAI {role, content} messages."""
+    parts = incoming.tool_messages if isinstance(incoming, MultiToolMessage) else [incoming]
+    return [{"role": m.role, "content": m.content or ""} for m in parts]
+
+PORT = int(os.environ.get("PORT", 9102))  # Cloud Run sets PORT; locally 9101 is the Parlant bridge's
 MODEL = os.environ.get("VERDICT_BRIDGE_MODEL", "gemini/gemini-2.5-flash")
 MAX_STEPS = 30  # tool-call rounds per turn before giving up (tau2's own orchestrator has a similar cap)
 ESCALATION_TOOL = "transfer_to_human_agents"
@@ -43,7 +83,7 @@ def _new_session(model: str) -> dict:
     agent = LLMAgent(tools=env.get_tools(), domain_policy=env.get_policy(), llm=model,
                      llm_args={"temperature": 0.0})
     # ponytail: one lock per session serialises turns of the same conversation; sessions run in parallel
-    return {"env": env, "agent": agent, "state": agent.get_init_state(), "lock": threading.Lock()}
+    return {"env": env, "agent": agent, "state": agent.get_init_state(), "lock": threading.Lock(), "model": model}
 
 
 def _session_for(key: str, model: str) -> dict:
@@ -66,19 +106,39 @@ def _result_of(tool_message) -> dict:
 
 
 def invoke(text: str, session_key: str | None = None, model: str | None = None) -> dict:
-    session = _session_for(session_key or DEFAULT_SESSION_KEY, model or MODEL)
-    agent, env = session["agent"], session["env"]
+    key = session_key or DEFAULT_SESSION_KEY
+    session = _session_for(key, model or MODEL)
+    agent, env, model_name = session["agent"], session["env"], session["model"]
+    tag = {"session.id": key, "gen_ai.conversation.id": key}
     trajectory: list = []
-    with session["lock"]:
+    with session["lock"], _span("invoke_agent airline", {**tag, "gen_ai.operation.name": "invoke_agent",
+                                                         "gen_ai.agent.name": "airline"}):
         state = session["state"]
         incoming = UserMessage.text(content=text)
         for _ in range(MAX_STEPS):
-            message, state = agent.generate_next_message(incoming, state)
+            with _span(f"chat {model_name}", {**tag, "gen_ai.operation.name": "chat",
+                                              "gen_ai.request.model": model_name,
+                                              "gen_ai.provider.name": model_name.split("/")[0],
+                                              "gen_ai.input.messages": json.dumps(_as_messages(incoming))}) as span:
+                message, state = agent.generate_next_message(incoming, state)
+                if span is not None:
+                    said = message.content or json.dumps([{"tool": c.name, "args": c.arguments} for c in message.tool_calls or []])
+                    span.set_attribute("gen_ai.output.messages", json.dumps([{"role": "assistant", "content": said}]))
+                    usage = message.usage or {}
+                    for attr, field in (("gen_ai.usage.input_tokens", "prompt_tokens"),
+                                        ("gen_ai.usage.output_tokens", "completion_tokens")):
+                        if isinstance(usage.get(field), int):
+                            span.set_attribute(attr, usage[field])
             if not message.is_tool_call():
                 break
             results = []
             for call in message.tool_calls:
-                result = env.get_response(call)
+                with _span(f"execute_tool {call.name}", {**tag, "gen_ai.operation.name": "execute_tool",
+                                                         "gen_ai.tool.name": call.name,
+                                                         "gen_ai.tool.call.arguments": json.dumps(call.arguments)}) as span:
+                    result = env.get_response(call)
+                    if span is not None:
+                        span.set_attribute("gen_ai.tool.call.result", json.dumps(_result_of(result)))
                 results.append(result)
                 trajectory.append({"tool": call.name, "args": call.arguments,
                                    "result": _result_of(result), "index": len(trajectory)})
@@ -144,6 +204,7 @@ def print_status():
     print(f"  Wired to:  {ENTRY_POINT_LABEL}")
     print(f"  Model:     {MODEL}")
     print("  Retrieve:  not wired (answers 404, so Verdict shows 'Not available')")
+    print(f"  Tracing:   {'on, to ' + os.environ['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] if TRACER else 'off'}")
     print(f"  Listening: http://127.0.0.1:{PORT}")
     print(f"  (Verdict in Docker: http://host.docker.internal:{PORT})")
 
