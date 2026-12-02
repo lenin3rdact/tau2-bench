@@ -68,7 +68,7 @@ def _as_messages(incoming) -> list:
     return [{"role": m.role, "content": m.content or ""} for m in parts]
 
 PORT = int(os.environ.get("PORT", 9102))  # Cloud Run sets PORT; locally 9101 is the Parlant bridge's
-MODEL = os.environ.get("VERDICT_BRIDGE_MODEL", "gemini/gemini-2.5-flash")
+MODEL = os.environ.get("VERDICT_BRIDGE_MODEL", "gemini/gemini-flash-latest")
 MAX_STEPS = 30  # tool-call rounds per turn before giving up (tau2's own orchestrator has a similar cap)
 ESCALATION_TOOL = "transfer_to_human_agents"
 ENTRY_POINT_LABEL = "tau2.agent.llm_agent.LLMAgent + tau2.domains.airline (policy.md, db.json, 14 tools)"
@@ -146,8 +146,12 @@ def invoke(text: str, session_key: str | None = None, model: str | None = None) 
         else:
             raise RuntimeError(f"agent made {MAX_STEPS} tool-call rounds without replying")
         session["state"] = state
+    reply = message.content or ""
+    # Weak models print their tool call or {"thought": ...} JSON as text; fail the turn instead of scoring it.
+    if reply.lstrip().startswith('{"thought"') or "default_api:" in reply:
+        raise RuntimeError(f"{model_name} replied with raw tool-call text: {reply[:120]!r}")
     escalated = any(step["tool"] == ESCALATION_TOOL for step in trajectory)
-    return {"reply": message.content or "", "outcome": "escalated" if escalated else "fulfilled",
+    return {"reply": reply, "outcome": "escalated" if escalated else "fulfilled",
             "trajectory": trajectory}
 
 

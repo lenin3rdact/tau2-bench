@@ -32,7 +32,7 @@ tau2-bench knows Verdict exists.
   state and its own fresh copy of `db.json`, so turns remember earlier turns and one conversation's
   bookings or cancellations never leak into another. No `session_id` means one shared default
   session. `/reset` forgets every session.
-- **Model:** any LiteLLM model string. Default `gemini/gemini-2.5-flash`, which needs
+- **Model:** any LiteLLM model string. Default `gemini/gemini-flash-latest`, which needs
   `GEMINI_API_KEY` in the repo-root dotenv file (tau2 loads it itself on import). Override with the
   `VERDICT_BRIDGE_MODEL` environment variable, or per call with Verdict's optional `model` field
   (arena runs). Temperature is 0.
